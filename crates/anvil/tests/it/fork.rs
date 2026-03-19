@@ -1984,3 +1984,105 @@ async fn test_config_with_osaka_hardfork_with_precompile_factory() {
         &expected_system_contracts,
     );
 }
+
+// Regression test: Anvil fork-mode deadlocks under concurrent RPC requests
+// with specific block numbers, causing contention on states RwLock + blocking recv.
+#[test]
+fn test_fork_concurrent_requests_no_deadlock() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let (_origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+        let origin_url = origin_handle.http_endpoint();
+
+        // Delay proxy (200ms)
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_url = format!("http://{}", proxy_addr);
+        let origin_for_proxy = origin_url.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Ok((mut client, _)) = proxy_listener.accept().await {
+                    let upstream_url = origin_for_proxy.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 65536];
+                        let n = tokio::io::AsyncReadExt::read(&mut client, &mut buf).await.unwrap_or(0);
+                        if n == 0 { return; }
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let body_start = req_str.find("\r\n\r\n").map(|i| i + 4).unwrap_or(n);
+                        let body = &buf[body_start..n];
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let http_client = reqwest::Client::new();
+                        if let Ok(resp) = http_client
+                            .post(&upstream_url)
+                            .header("Content-Type", "application/json")
+                            .body(body.to_vec())
+                            .send()
+                            .await
+                        {
+                            let resp_body = resp.bytes().await.unwrap_or_default();
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                                resp_body.len()
+                            );
+                            let _ = tokio::io::AsyncWriteExt::write_all(&mut client, response.as_bytes()).await;
+                            let _ = tokio::io::AsyncWriteExt::write_all(&mut client, &resp_body).await;
+                        }
+                    });
+                }
+            }
+        });
+
+        // Fork with block-time 1 (interval mining) to create state history
+        let fork_config = NodeConfig::test()
+            .with_eth_rpc_url(Some(proxy_url))
+            .with_blocktime(Some(Duration::from_secs(1)));
+        let (fork_api, fork_handle) = spawn(fork_config).await;
+        let fork_provider = fork_handle.http_provider();
+
+        // Wait for a few blocks to be mined so we have block history
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        let current_block = fork_provider.get_block_number().await.unwrap();
+        assert!(current_block >= 2, "Need at least 2 blocks for historic queries");
+
+        let addresses: Vec<Address> = (0..50u64)
+            .map(|i| {
+                let mut bytes = [0u8; 20];
+                bytes[0..8].copy_from_slice(&i.to_be_bytes());
+                Address::from(bytes)
+            })
+            .collect();
+
+        // Query with specific block numbers to hit with_database_at -> states.upgradable_read()
+        // While interval mining continues to take states.write()
+        let timeout = tokio::time::timeout(Duration::from_secs(60), async {
+            let mut handles = Vec::new();
+            for addr in addresses {
+                // Query at block 1 (historic) — goes through states lock path
+                let p = fork_provider.clone();
+                handles.push(tokio::spawn(async move {
+                    let _ = p.get_balance(addr).block_id(BlockId::number(1)).await;
+                }));
+                let p = fork_provider.clone();
+                handles.push(tokio::spawn(async move {
+                    let _ = p.get_code_at(addr).block_id(BlockId::number(1)).await;
+                }));
+                let p = fork_provider.clone();
+                handles.push(tokio::spawn(async move {
+                    let _ = p.get_transaction_count(addr).block_id(BlockId::number(1)).await;
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        })
+        .await;
+
+        assert!(timeout.is_ok(), "Deadlock detected: concurrent fork requests with block numbers timed out");
+    });
+}

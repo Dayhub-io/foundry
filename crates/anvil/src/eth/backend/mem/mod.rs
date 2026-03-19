@@ -105,7 +105,7 @@ use foundry_primitives::{
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use op_alloy_consensus::DEPOSIT_TX_TYPE_ID;
 use op_revm::{OpContext, OpHaltReason, OpTransaction};
-use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
+use parking_lot::{Mutex, RwLock};
 use revm::{
     Database as RevmDatabase, DatabaseCommit, Inspector,
     context::{Block as RevmBlock, BlockEnv, Cfg, TxEnv},
@@ -1411,11 +1411,14 @@ impl<N: Network> Backend<N> {
         let parent_hash = block.header.parent_hash;
         let trace_config = TracingInspectorConfig::from_parity_config(trace_types);
 
-        let read_guard = self.states.upgradable_read();
-        if let Some(state) = read_guard.get_state(&parent_hash) {
-            self.replay_block_transactions_with_inspector(&block, state, trace_config, trace_types)
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
+        {
+            let read_guard = self.states.read();
+            if let Some(state) = read_guard.get_state(&parent_hash) {
+                return self.replay_block_transactions_with_inspector(&block, state, trace_config, trace_types);
+            }
+        }
+        {
+            let mut write_guard = self.states.write();
             let state = write_guard.get_on_disk_state(&parent_hash)?;
             self.replay_block_transactions_with_inspector(&block, state, trace_config, trace_types)
         }
@@ -3096,11 +3099,18 @@ where
                 .await?
                 .map(|block| (block.header.hash, block))
             {
-                let read_guard = self.states.upgradable_read();
-                if let Some(state_db) = read_guard.get_state(&block_hash) {
-                    return Ok(f(Box::new(state_db), block_env_from_header(&block.header)));
-                } else {
-                    let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
+                // Use read() instead of upgradable_read() to allow concurrent readers.
+                // upgradable_read permits only one holder, causing deadlock when
+                // f() blocks on SharedBackend::recv() while other requests wait on the lock.
+                {
+                    let read_guard = self.states.read();
+                    if let Some(state_db) = read_guard.get_state(&block_hash) {
+                        return Ok(f(Box::new(state_db), block_env_from_header(&block.header)));
+                    }
+                }
+                // State not in memory — load from disk (requires write lock).
+                {
+                    let mut write_guard = self.states.write();
                     if let Some(state) = write_guard.get_on_disk_state(&block_hash) {
                         return Ok(f(Box::new(state), block_env_from_header(&block.header)));
                     }
@@ -3397,11 +3407,14 @@ where
             Ok(f(result, cache_db, inspector, tx_env.base, env))
         };
 
-        let read_guard = self.states.upgradable_read();
-        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
-            trace(state)
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
+        {
+            let read_guard = self.states.read();
+            if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
+                return trace(state);
+            }
+        }
+        {
+            let mut write_guard = self.states.write();
             let state = write_guard
                 .get_on_disk_state(&block.header.parent_hash)
                 .ok_or(BlockchainError::BlockNotFound)?;
@@ -3511,12 +3524,15 @@ where
                     Ok(db_full.clone())
                 };
 
-            let read_guard = self.states.upgradable_read();
-            if let Some(db) = read_guard.get_state(&hash) {
-                return_state_or_throw_err(Some(db))?
-            } else {
-                let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-                return_state_or_throw_err(write_guard.get_on_disk_state(&hash))?
+            {
+                let read_guard = self.states.read();
+                if let Some(db) = read_guard.get_state(&hash) {
+                    return_state_or_throw_err(Some(db))?
+                } else {
+                    drop(read_guard);
+                    let mut write_guard = self.states.write();
+                    return_state_or_throw_err(write_guard.get_on_disk_state(&hash))?
+                }
             }
         };
 
