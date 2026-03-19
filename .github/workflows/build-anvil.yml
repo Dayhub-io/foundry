@@ -1,0 +1,47 @@
+name: Build Anvil Binary
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/anvil-fork-deadlock]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: anvil-build-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build anvil
+        run: cargo build --release --bin anvil --bin cast --bin forge
+
+      - name: Package binaries
+        run: |
+          mkdir -p dist
+          cp target/release/anvil target/release/cast target/release/forge dist/
+          cd dist && tar czf ../foundry-fix-deadlock-linux-amd64.tar.gz anvil cast forge
+          sha256sum ../foundry-fix-deadlock-linux-amd64.tar.gz
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fix-deadlock-v1
+          name: "Anvil fork-deadlock fix"
+          body: "Built from fix/anvil-fork-deadlock branch (commit ${{ github.sha }})"
+          files: foundry-fix-deadlock-linux-amd64.tar.gz
+          make_latest: true
